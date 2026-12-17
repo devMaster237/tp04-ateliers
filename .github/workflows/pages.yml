@@ -1,0 +1,99 @@
+name: CD ateliers
+on:
+    push:
+        branches: [main]
+    pull_request:
+        branches: [main]
+
+permissions:
+    contents: read
+
+jobs:
+    prepare:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 8
+        outputs:
+            stable_sha: ${{ steps.stable.outputs.sha }}
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v7
+                with:
+                    node-version: '24'
+            - name: Construire et tester en préproduction
+                env:
+                    RELEASE_ID: ${{ github.sha }}
+                run: |
+                    node scripts/build.mjs
+                    python3 -m http.server 8000 --bind 127.0.0.1 --directory dist &
+                    trap 'kill "$!" 2>/dev/null || true' EXIT
+                    node scripts/smoke.mjs http://127.0.0.1:8000 "$RELEASE_ID"
+            - name: Préparer Pages
+                if: github.event_name == 'push'
+                uses: actions/configure-pages@v5
+            - name: Archiver le site candidat
+                if: github.event_name == 'push'
+                uses: actions/upload-pages-artifact@v4
+                with:
+                    path: dist
+            - name: Récupérer la version validée
+                if: github.event_name == 'push'
+                uses: actions/checkout@v6
+                with:
+                    ref: refs/tags/v1.0.0
+                    path: stable
+            - name: Construire le site de secours
+                if: github.event_name == 'push'
+                id: stable
+                working-directory: stable
+                run: |
+                    release=$(git rev-parse HEAD)
+                    RELEASE_ID="$release" node scripts/build.mjs
+                    echo "sha=$release" >> "$GITHUB_OUTPUT"
+            - name: Archiver le site de secours
+                if: github.event_name == 'push'
+                uses: actions/upload-pages-artifact@v4
+                with:
+                    name: secours-pages
+                    path: stable/dist
+
+    publish:
+        needs: prepare
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 25
+        permissions:
+            contents: read
+            pages: write
+            id-token: write
+        concurrency:
+            group: github-pages
+            cancel-in-progress: false
+        environment:
+            name: github-pages
+            url: ${{ steps.deploy.outputs.page_url }}
+        steps:
+            - uses: actions/checkout@v6
+            - uses: actions/setup-node@v7
+                with:
+                    node-version: '24'
+            - name: Publier le candidat
+                id: deploy
+                uses: actions/deploy-pages@v4
+            - name: Vérifier les inscriptions en production
+                id: smoke
+                env:
+                    SITE_URL: ${{ steps.deploy.outputs.page_url }}
+                    RELEASE_ID: ${{ github.sha }}
+                run: node scripts/smoke.mjs "$SITE_URL" "$RELEASE_ID" ouvertes
+            - name: Restaurer le site stable
+                if: ${{ failure() && steps.smoke.outcome == 'failure' }}
+                id: rollback
+                uses: actions/deploy-pages@v4
+                with:
+                    artifact_name: secours-pages
+            - name: Vérifier le retour arrière
+                if: ${{ failure() && steps.rollback.outcome == 'success' }}
+                env:
+                    SITE_URL: ${{ steps.rollback.outputs.page_url }}
+                    STABLE_SHA: ${{ needs.prepare.outputs.stable_sha }}
+                run: node scripts/smoke.mjs "$SITE_URL" "$STABLE_SHA" ouvertes
